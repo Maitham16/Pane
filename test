@@ -1,0 +1,11 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cp -R main.cpp test.cpp build art "$tmp/"
+cd "$tmp"
+export PANE_TEST_ID="PaneTest-$(uuidgen)" QT_QPA_PLATFORM=offscreen
+./build test.cpp
+PANE_STEP=write ./Pane
+PANE_STEP=read ./Pane
