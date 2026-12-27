@@ -3,6 +3,49 @@
 #endif
 #include <QtWidgets>
 
+#include "Canvas.h"
+
+class Chrome : public QProxyStyle {
+public:
+    Chrome() : QProxyStyle("Fusion") {}
+    void drawComplexControl(ComplexControl cc, const QStyleOptionComplex *o,
+        QPainter *p, const QWidget *w) const override {
+        auto t = qstyleoption_cast<const QStyleOptionTitleBar*>(o);
+        if (!t || cc != CC_TitleBar)
+            return QProxyStyle::drawComplexControl(cc, o, p, w);
+
+        p->save();
+        p->setRenderHint(QPainter::Antialiasing);
+        bool active = t->state & State_Active;
+        p->fillRect(t->rect, QColor(active ? "#202e50" : "#43516e"));
+        auto r = [&](SubControl sc) { return subControlRect(cc, o, sc, w); };
+        t->icon.paint(p, r(SC_TitleBarSysMenu).adjusted(3,3,-3,-3));
+        p->setPen(Qt::white);
+        auto box = r(SC_TitleBarLabel).adjusted(8,0,-6,0);
+        p->drawText(box, Qt::AlignVCenter,
+            p->fontMetrics().elidedText(t->text, Qt::ElideRight, box.width()));
+
+        for (auto sc : {SC_TitleBarMinButton, SC_TitleBarMaxButton,
+                        SC_TitleBarNormalButton, SC_TitleBarCloseButton}) {
+            if (!(t->subControls & sc) || r(sc).isEmpty()) continue;
+            bool x = sc == SC_TitleBarCloseButton;
+            if (t->activeSubControls & sc)
+                p->fillRect(r(sc), QColor(x ? "#dc4760" : "#536d9f"));
+            auto c = r(sc).center();
+            p->save();
+            p->translate(c);
+            if (x) {
+                p->drawLine(-5,-5,5,5);
+                p->drawLine(-5,5,5,-5);
+            } else if (sc == SC_TitleBarMinButton)
+                p->drawLine(-5,4,5,4);
+            else p->drawRect(-5,-5,10,10);
+            p->restore();
+        }
+        p->restore();
+    }
+};
+
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
     app.setStyle("Fusion");
@@ -53,6 +96,18 @@ int main(int argc, char **argv) {
             else
                 open();
         });
+        auto side = new QMenu(key);
+        side->addAction("Open " + name, open);
+        side->addAction("Maximize", [=] { open(); win->showMaximized(); });
+        side->addAction("Minimize", win, &QWidget::showMinimized);
+        side->addAction("Close", win, &QWidget::close);
+        key->setContextMenuPolicy(Qt::CustomContextMenu);
+        QObject::connect(key, &QWidget::customContextMenuRequested,
+            [=](QPoint) {
+                int y = -side->sizeHint().height() - 8;
+                side->popup(key->mapToGlobal(QPoint(0, y)));
+            });
+
         return win;
     };
 
@@ -248,6 +303,126 @@ int main(int argc, char **argv) {
     });
     spin.start(33);
 
+    auto studio = new QWidget;
+    auto layout = new QVBoxLayout(studio);
+    auto strip = new QHBoxLayout;
+    auto actions = new QToolBar;
+    auto canvas = new Canvas;
+    auto status = new QLabel("1200 × 750");
+    canvas->status = status;
+    canvas->path = home + "/Painting.png";
+    canvas->setCursor(Qt::CrossCursor);
+    canvas->setMinimumSize(360, 215);
+    canvas->page.fill(Qt::white);
+    layout->addWidget(actions);
+    layout->addLayout(strip);
+    layout->addWidget(canvas, 1);
+
+    if (QFile::exists(canvas->path)) {
+        QImage saved(canvas->path);
+        if (saved.size() == canvas->page.size())
+            canvas->page = saved.convertToFormat(QImage::Format_RGB32);
+        else {
+            canvas->setDisabled(true);
+            status->setText("Unreadable");
+        }
+    }
+
+    auto tools = new QComboBox;
+    tools->addItems({"Brush", "Eraser", "Line", "Box", "Oval", "Fill"});
+    auto size = new QSpinBox;
+    size->setRange(1, 96);
+    size->setValue(canvas->widthPx);
+    size->setSuffix(" px");
+    auto solid = new QCheckBox("Solid");
+    strip->addWidget(tools);
+    strip->addWidget(size);
+    strip->addWidget(solid);
+    QObject::connect(tools, &QComboBox::currentTextChanged,
+        [=](QString t) { canvas->tool = t; });
+    QObject::connect(size, &QSpinBox::valueChanged,
+        [=](int n) { canvas->widthPx = n; });
+    QObject::connect(solid, &QCheckBox::toggled,
+        [=](bool on) { canvas->solid = on; });
+
+    auto custom = new QToolButton;
+    custom->setText("Color");
+    auto use = [=](QColor c) {
+        if (!c.isValid()) return;
+        canvas->ink = c;
+        custom->setStyleSheet("border-bottom: 5px solid " + c.name());
+    };
+    QObject::connect(custom, &QToolButton::clicked, [=] {
+        use(QColorDialog::getColor(canvas->ink, studio));
+    });
+    use(canvas->ink);
+    strip->addWidget(custom);
+
+    for (QString color : {"#152340","#2954dc","#00a897","#ffcb47",
+                          "#fe6953","#c944a4","#8852df","#ffffff"}) {
+        auto chip = new QToolButton;
+        chip->setFixedSize(24, 24);
+        chip->setToolTip(color);
+        chip->setStyleSheet("border-radius:12px; background:" + color);
+        strip->addWidget(chip);
+        QObject::connect(chip, &QToolButton::clicked,
+            [=] { use(QColor(color)); });
+    }
+    strip->addStretch();
+    strip->addWidget(status);
+
+    auto command = [=](QString name, QKeySequence key, auto fn) {
+        auto a = actions->addAction(name, fn);
+        a->setShortcut(key);
+        a->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+        studio->addAction(a);
+        canvas->addAction(a);
+    };
+    command("Undo", QKeySequence::Undo, [=] { canvas->step(true); });
+    command("Redo", QKeySequence::Redo, [=] { canvas->step(false); });
+    command("Clear", QKeySequence(), [=] {
+        canvas->remember();
+        canvas->page.fill(Qt::white);
+        canvas->save();
+    });
+
+    command("Open", QKeySequence::Open, [=] {
+        auto f = QFileDialog::getOpenFileName(studio, "Open picture",
+            home, "Images (*.jpg *.jpeg *.png)");
+        if (f.isEmpty()) return;
+        QImage img(f);
+        if (img.isNull()) {
+            status->setText("Open failed");
+            return;
+        }
+        canvas->remember();
+        auto &page = canvas->page;
+        page.fill(Qt::white);
+        img = img.scaled(page.size(), Qt::KeepAspectRatio,
+                         Qt::SmoothTransformation);
+        QPainter p(&page);
+        p.drawImage(page.rect().center()-img.rect().center(), img);
+        p.end();
+        canvas->save();
+    });
+    command("Save", QKeySequence::Save, [=] { canvas->save(); });
+    command("Export PNG", QKeySequence::SaveAs, [=] {
+        auto f = QFileDialog::getSaveFileName(studio, "Export picture",
+            "Sketch.png", "PNG image (*.png)");
+        if (f.isEmpty()) return;
+        QSaveFile out(f);
+        bool ok = out.open(QIODevice::WriteOnly)
+            && canvas->page.save(&out, "PNG") && out.commit();
+        status->setText(ok ? "Exported" : "Export failed");
+    });
+    canvas->setContextMenuPolicy(Qt::ActionsContextMenu);
+    auto paintWin = pin("Paint", studio, {155, 35});
+    paintWin->resize(865, 565);
+    paintWin->hide();
+    studio->setMinimumWidth(720);
+    studio->setFocusProxy(tools);
+    actions->setEnabled(canvas->isEnabled());
+
     for (auto button : desk.findChildren<QPushButton*>()) {
         QIcon icon(art + button->text() + ".png");
         button->setIcon(icon);
@@ -275,6 +450,85 @@ int main(int argc, char **argv) {
         QMenu { border: 1px solid #58649c; }
         QComboBox { padding: 9px; font-size: 17px; }
         QTreeView, QHeaderView { font-size: 15px; }
+    )");
+
+    auto paintAction = menu->actions().last();
+    auto orbitAction = menu->actions().at(7);
+    auto settings = menu->actions().at(3);
+    auto finder = menu->actions().at(2);
+    menu->insertAction(finder, paintAction);
+    menu->insertAction(finder, orbitAction);
+    menu->insertAction(finder, settings);
+    menu->insertSeparator(finder);
+    for (auto action : menu->actions()) {
+        if (action->text() == "Notes")
+            action->setShortcut(QKeySequence("Ctrl+1"));
+    }
+    paintAction->setShortcut(QKeySequence("Ctrl+2"));
+    desk.addAction(paintAction);
+    desk.addAction(menu->actions().first());
+
+    auto right = new QMenu(&desk);
+    right->addAction(paintAction);
+    right->addAction(menu->actions().first());
+    right->addAction(orbitAction);
+    right->addAction(settings);
+    right->addSeparator();
+    right->addAction("Tile windows", area, &QMdiArea::tileSubWindows);
+    right->addAction("Cascade", area, &QMdiArea::cascadeSubWindows);
+    right->addAction("Show desktop", [=] {
+        for (auto w : area->subWindowList()) w->hide();
+    });
+    auto target = area->viewport();
+    area->setContextMenuPolicy(Qt::CustomContextMenu);
+    QObject::connect(area, &QWidget::customContextMenuRequested,
+        [=](QPoint p) { right->popup(target->mapToGlobal(p)); });
+
+    auto fileMenu = new QMenu(files);
+    fileMenu->addAction("Open painting", paintAction, &QAction::trigger);
+    fileMenu->addAction("Open note", menu->actions().first(),
+                        &QAction::trigger);
+    fileMenu->addAction(finder);
+    files->setContextMenuPolicy(Qt::CustomContextMenu);
+    QObject::connect(files, &QWidget::customContextMenuRequested,
+        [=](QPoint p) {
+            fileMenu->popup(files->viewport()->mapToGlobal(p));
+        });
+    QObject::connect(files, &QTreeView::doubleClicked,
+        [=](QModelIndex i) {
+            if (model->filePath(i) == canvas->path) paintAction->trigger();
+        });
+
+    bar->setSpacing(8);
+    for (auto key : desk.findChildren<QPushButton*>()) {
+        if (key->text() == "Orbit") bar->insertWidget(4, key);
+        if (key->text() == "Paint") bar->insertWidget(2, key);
+    }
+    studio->setStyleSheet(R"(
+        QWidget { color: #17213d; background: #f5f7fc; }
+        QToolButton { font-size: 15px; padding: 6px; border-radius: 6px; }
+        QToolButton:hover { background: #dce5ff; }
+        QToolButton:pressed { background: #b6caff; }
+        QComboBox, QSpinBox {
+            background: white; border: 1px solid #cbd4eb;
+            padding: 5px 10px; border-radius: 7px;
+        }
+        QLabel { color: #315886; padding: 4px; font-size: 13px; }
+    )");
+
+    for (auto w : area->subWindowList()) {
+        auto key = w->windowTitle().section(' ', 0, 0);
+        w->setWindowIcon(QIcon(art + key + ".png"));
+    }
+    app.setStyle(new Chrome);
+    app.setStyleSheet(app.styleSheet() + R"(
+        QMenu { padding: 6px; }
+        QMenu::item { padding: 8px 26px; border-radius: 6px; }
+        QMenu::separator { height: 1px; background: #394665; margin: 4px; }
+        QPlainTextEdit, QTreeView {
+            color: #17213d; background: #fbfcff; border: 0;
+            selection-background-color: #305de8;
+        }
     )");
 
     desk.show();
